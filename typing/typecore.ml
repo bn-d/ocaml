@@ -2255,9 +2255,12 @@ and type_pat_aux
         pat_attributes = sp.ppat_attributes;
         pat_env = !!penv }
   | Ppat_interval (c1, c2) ->
+      (* BND-TODO: *)
       let open Ast_helper in
       let get_bound = function
-        | {pconst_desc = Pconst_char c; _} -> c
+        | {pconst_desc = Pconst_char c | Pconst_int c; _}
+
+        -> c
         | {pconst_loc = loc; _} ->
             Error.log_and_raise loc !!penv Invalid_interval
       in

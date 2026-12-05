@@ -49,6 +49,7 @@ module Simple : sig
         (Longident.t loc * label_description * pattern) list * closed_flag
     | `Array of mutable_flag * pattern list
     | `Lazy of pattern
+    | `Interval of  constant * constant
   ]
   type pattern = view pattern_data
 
@@ -92,6 +93,7 @@ module Head : sig
              hence the (unit -> ...) delay *)
     | Array of mutable_flag * int
     | Lazy
+    | Interval of constant * constant
 
   type t = desc pattern_data
 

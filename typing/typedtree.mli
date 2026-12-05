@@ -147,6 +147,8 @@ and 'k pattern_desc =
          *)
   | Tpat_exception : value general_pattern -> computation pattern_desc
         (** exception P *)
+  | Tpat_interval : constant * constant -> value pattern_desc
+        (** c1 .. c2 *)
   (* generic constructions *)
   | Tpat_or :
       'k general_pattern * 'k general_pattern * Types.row_desc option ->
