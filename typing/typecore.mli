@@ -219,7 +219,6 @@ type error =
   | Not_a_packed_module of type_expr
   | Unexpected_existential of existential_restriction * string
   | Invalid_interval
-  | Interval_too_large of int
   | Invalid_for_loop_index
   | No_value_clauses
   | Exception_pattern_disallowed

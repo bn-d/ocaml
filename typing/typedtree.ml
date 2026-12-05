@@ -957,16 +957,3 @@ let remove_module_constraint me =
   match me.mod_desc with
   | Tmod_constraint (me, _, _, _) -> me
   | _ -> me
-
-(* [lo .. hi] is unfolded into the or-pattern [lo | (lo+1) .. hi]. *)
-let unfold_interval p =
-  match p.pat_desc with
-  | Tpat_interval (Const_int lo, Const_int hi) ->
-      let const n = { p with pat_desc = Tpat_constant (Const_int n) } in
-      if lo >= hi then const lo
-      else
-        let rest =
-          { p with pat_desc = Tpat_interval (Const_int (lo + 1), Const_int hi) }
-        in
-        { p with pat_desc = Tpat_or (const lo, rest, None) }
-  | _ -> p

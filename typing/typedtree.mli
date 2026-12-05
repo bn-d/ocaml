@@ -971,8 +971,3 @@ val map_apply_arg:
 val path_of_module : module_expr -> Path.t option
 
 val remove_module_constraint : module_expr -> module_expr
-
-val unfold_interval : pattern -> pattern
-(** [unfold_interval p] unfolds one step of an integer interval pattern
-    [lo .. hi] into [lo | (lo+1) .. hi] (or into the constant [lo] when
-    [lo >= hi]); any other pattern is returned unchanged. *)

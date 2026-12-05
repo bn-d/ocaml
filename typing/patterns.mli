@@ -19,6 +19,40 @@ open Typedtree
 open Types
 open Data_types
 
+module Numeric : sig
+  (** Integer and character constants and intervals, viewed as closed ranges
+      of machine integers. *)
+
+  type kind = Int | Char
+
+  type range = { kind : kind; lo : int; hi : int }
+
+  val min_of : kind -> int
+  val max_of : kind -> int
+
+  val of_constants : constant -> constant -> range option
+  val of_pat_desc : 'k pattern_desc -> range option
+  val to_constant : kind -> int -> constant
+  val bounds : range -> constant * constant
+
+  val overlap : range -> range -> bool
+
+  val contains : range -> range -> bool
+  (** [contains r1 r2]: every value of [r2] is in [r1]. *)
+
+  val inter : range -> range -> range option
+
+  val cuts : range list -> int list
+  (** Sorted start points of the elementary ranges of a set of ranges. *)
+
+  val split : int list -> range -> range list
+  (** [split (cuts rs) r] cuts [r] into ranges that are, for each element of
+      [rs], either included in it or disjoint from it. *)
+
+  val covers_all : kind -> range list -> bool
+  val find_outside : kind -> range list -> int option
+end
+
 val omega : pattern
 (** aka. "Tpat_any" or "_"  *)
 
@@ -49,6 +83,7 @@ module Simple : sig
         (Longident.t loc * label_description * pattern) list * closed_flag
     | `Array of mutable_flag * pattern list
     | `Lazy of pattern
+    | `Interval of  constant * constant
   ]
   type pattern = view pattern_data
 
@@ -92,6 +127,7 @@ module Head : sig
              hence the (unit -> ...) delay *)
     | Array of mutable_flag * int
     | Lazy
+    | Interval of constant * constant
 
   type t = desc pattern_data
 

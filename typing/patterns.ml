@@ -35,6 +35,96 @@ let rec omegas i =
 
 let omega_list l = List.map (fun _ -> omega) l
 
+(* Integer and character ranges.
+
+   Constants and intervals of type [int] or [char] are viewed as closed
+   ranges [lo, hi] of machine integers. Exhaustiveness checking and match
+   compilation need heads that are either equal or disjoint; [cuts] and
+   [split] cut a set of ranges at their boundaries into such "elementary"
+   ranges, so that no range is ever enumerated value by value. *)
+module Numeric = struct
+  type kind = Int | Char
+
+  type range = { kind : kind; lo : int; hi : int }
+
+  let min_of = function Int -> min_int | Char -> 0
+  let max_of = function Int -> max_int | Char -> 255
+
+  let of_constants c1 c2 =
+    match c1, c2 with
+    | Const_int a, Const_int b -> Some { kind = Int; lo = a; hi = b }
+    | Const_char a, Const_char b ->
+        Some { kind = Char; lo = Char.code a; hi = Char.code b }
+    | _ -> None
+
+  let of_pat_desc : type k. k pattern_desc -> range option = function
+    | Tpat_constant c -> of_constants c c
+    | Tpat_interval (c1, c2) -> of_constants c1 c2
+    | _ -> None
+
+  let to_constant kind n =
+    match kind with
+    | Int -> Const_int n
+    | Char -> Const_char (Char.chr n)
+
+  let bounds r = (to_constant r.kind r.lo, to_constant r.kind r.hi)
+
+  let overlap r1 r2 = r1.kind = r2.kind && r1.lo <= r2.hi && r2.lo <= r1.hi
+
+  (* [contains r1 r2]: every value of [r2] is in [r1] *)
+  let contains r1 r2 = r1.kind = r2.kind && r1.lo <= r2.lo && r2.hi <= r1.hi
+
+  let inter r1 r2 =
+    if overlap r1 r2 then
+      Some { r1 with lo = max r1.lo r2.lo; hi = min r1.hi r2.hi }
+    else None
+
+  (* sorted start points of the elementary ranges *)
+  let cuts ranges =
+    List.concat_map
+      (fun r -> r.lo :: (if r.hi < max_of r.kind then [r.hi + 1] else []))
+      ranges
+    |> List.sort_uniq compare
+
+  (* [split cuts r] cuts [r] at the points of [cuts] *)
+  let split cuts r =
+    let rec go start = function
+      | c :: rest when c <= start -> go start rest
+      | c :: rest when c <= r.hi -> { r with lo = start; hi = c - 1 } :: go c rest
+      | _ -> [ { r with lo = start } ]
+    in
+    go r.lo cuts
+
+  (* do the (disjoint) ranges cover the whole type? *)
+  let covers_all kind ranges =
+    let ranges = List.sort (fun a b -> compare a.lo b.lo) ranges in
+    let rec go next = function
+      | [] -> false
+      | r :: rest ->
+          if r.lo > next then false
+          else if r.hi >= max_of kind then true
+          else go (max next (r.hi + 1)) rest
+    in
+    go (min_of kind) ranges
+
+  (* a value of the given kind outside all [ranges], if any, preferring
+     small values *)
+  let find_outside kind ranges =
+    let covered i = List.exists (fun r -> r.lo <= i && i <= r.hi) ranges in
+    let cands =
+      0 :: List.concat_map
+             (fun r ->
+                (if r.hi < max_of kind then [r.hi + 1] else [])
+                @ (if r.lo > min_of kind then [r.lo - 1] else []))
+             ranges
+      |> List.filter (fun i -> min_of kind <= i && i <= max_of kind)
+    in
+    let nonneg, neg = List.partition (fun i -> i >= 0) cands in
+    let nonneg = List.sort_uniq compare nonneg in
+    let neg = List.sort_uniq (fun a b -> compare b a) neg in
+    List.find_opt (fun i -> not (covered i)) (nonneg @ neg)
+end
+
 module Non_empty_row = struct
   type 'a t = 'a * Typedtree.pattern list
 
@@ -61,6 +151,7 @@ module Simple = struct
         (Longident.t loc * label_description * pattern) list * closed_flag
     | `Array of mutable_flag * pattern list
     | `Lazy of pattern
+    | `Interval of constant * constant
   ]
 
   type pattern = view pattern_data
@@ -105,18 +196,10 @@ module General = struct
     | Tpat_array (am,ps) -> `Array (am, ps)
     | Tpat_or (p, q, row_desc) -> `Or (p, q, row_desc)
     | Tpat_lazy p -> `Lazy p
-    | Tpat_interval _ ->
-       (* Intervals are desugared in [view], which has access to the
-          enclosing pattern. *)
-       assert false
+    | Tpat_interval (cst1, cst2) -> `Interval (cst1, cst2)
 
-  (* Intervals are viewed as or-patterns; the typechecker bounds their size. *)
   let view p : pattern =
-    match p.pat_desc with
-    | Tpat_interval _ ->
-        let q = Typedtree.unfold_interval p in
-        { q with pat_desc = view_desc q.pat_desc }
-    | _ -> { p with pat_desc = view_desc p.pat_desc }
+    { p with pat_desc = view_desc p.pat_desc }
 
   let erase_desc = function
     | `Any -> Tpat_any
@@ -133,6 +216,7 @@ module General = struct
     | `Array (am, ps) -> Tpat_array (am, ps)
     | `Or (p, q, row_desc) -> Tpat_or (p, q, row_desc)
     | `Lazy p -> Tpat_lazy p
+    | `Interval (cst1, cst2) -> Tpat_interval (cst1, cst2)
 
   let erase p : Typedtree.pattern =
     { p with pat_desc = erase_desc p.pat_desc }
@@ -159,6 +243,7 @@ module Head : sig
           type_row : unit -> row_desc; }
     | Array of mutable_flag * int
     | Lazy
+    | Interval of constant * constant
 
   type t = desc pattern_data
 
@@ -186,6 +271,7 @@ end = struct
              hence the (unit -> ...) delay *)
     | Array of mutable_flag * int
     | Lazy
+    | Interval of constant * constant
 
   type t = desc pattern_data
 
@@ -217,6 +303,9 @@ end = struct
           Record lbls, pats
       | `Lazy p ->
           Lazy, [p]
+      | `Interval (c1, c2) ->
+          (* a singleton interval is a constant *)
+          (if c1 = c2 then Constant c1 else Interval (c1, c2)), []
     in
     let desc, pats = deconstruct_desc q.pat_desc in
     { q with pat_desc = desc }, pats
@@ -231,6 +320,7 @@ end = struct
       | Record l -> List.length l
       | Variant { has_arg; _ } -> if has_arg then 1 else 0
       | Lazy -> 1
+      | Interval _ -> 0
 
   let to_omega_pattern t =
     let pat_desc =
@@ -256,6 +346,7 @@ end = struct
             ) lbls
           in
           Tpat_record (lst, Closed)
+      | Interval (c1, c2) -> Tpat_interval (c1, c2)
     in
     { t with
       pat_desc;

@@ -178,7 +178,6 @@ type error =
   | Not_a_packed_module of type_expr
   | Unexpected_existential of existential_restriction * string
   | Invalid_interval
-  | Interval_too_large of int
   | Invalid_for_loop_index
   | No_value_clauses
   | Exception_pattern_disallowed
@@ -729,8 +728,6 @@ let has_poly_constraint spat =
   | _ -> false
 
 (* Typing of patterns *)
-
-let max_interval_size = 1024
 
 (* Simplified patterns for effect continuations *)
 let type_continuation_pat env expected_ty sp =
@@ -2257,52 +2254,28 @@ and type_pat_aux
         pat_type = type_constant cst;
         pat_attributes = sp.ppat_attributes;
         pat_env = !!penv }
-  | Ppat_interval (({pconst_desc = Pconst_integer (_, None); _} as c1),
-                   ({pconst_desc = Pconst_integer (_, None); _} as c2)) ->
-      (* Integer ranges [lo .. hi] are inclusive on both ends, like
-         character ranges. They are unfolded into or-patterns by
-         [Patterns.General.view]; to keep the generated code and the
-         exhaustiveness check tractable, their size is bounded. *)
-      let get_bound c =
-        match constant_or_raise !!penv loc c with
-        | Const_int n -> n
-        | _ -> assert false
+  | Ppat_interval (c1, c2) ->
+      (* [lo .. hi] on integers or characters is inclusive on both ends;
+         the bounds may be given in either order. *)
+      let bound c =
+        match constant_or_raise !!penv c.pconst_loc c with
+        | (Const_int _ | Const_char _) as k -> k
+        | _ -> Error.log_and_raise c.pconst_loc !!penv Invalid_interval
       in
-      let n1 = get_bound c1 in
-      let n2 = get_bound c2 in
-      let lo, hi = if n1 <= n2 then n1, n2 else n2, n1 in
-      (* [hi - lo] cannot overflow in a meaningful way: compare via
-         [hi - lo < 0], which also catches wrap-around. *)
-      let span = hi - lo in
-      if span < 0 || span >= max_interval_size then
-        Error.log_and_raise loc !!penv (Interval_too_large max_interval_size);
+      let k1 = bound c1 in
+      let k2 = bound c2 in
+      let lo, hi =
+        match k1, k2 with
+        | Const_int a, Const_int b -> if a <= b then k1, k2 else k2, k1
+        | Const_char a, Const_char b -> if a <= b then k1, k2 else k2, k1
+        | _ -> Error.log_and_raise c2.pconst_loc !!penv Invalid_interval
+      in
       rvp @@ solve_expected {
-        pat_desc = Tpat_interval (Const_int lo, Const_int hi);
+        pat_desc = Tpat_interval (lo, hi);
         pat_loc = loc; pat_extra = [];
-        pat_type = Predef.type_int;
+        pat_type = type_constant lo;
         pat_attributes = sp.ppat_attributes;
         pat_env = !!penv }
-  | Ppat_interval (c1, c2) ->
-      let open Ast_helper in
-      let get_bound = function
-        | {pconst_desc = Pconst_char c; _} -> c
-        | {pconst_loc = loc; _} ->
-            Error.log_and_raise loc !!penv Invalid_interval
-      in
-      let c1 = get_bound c1 in
-      let c2 = get_bound c2 in
-      let gloc = {loc with Location.loc_ghost=true} in
-      let rec loop c1 c2 =
-        if c1 = c2 then Pat.constant ~loc:gloc (Const.char ~loc:gloc c1)
-        else
-          Pat.or_ ~loc:gloc
-            (Pat.constant ~loc:gloc (Const.char ~loc:gloc c1))
-            (loop (Char.chr(Char.code c1 + 1)) c2)
-      in
-      let p = if c1 <= c2 then loop c1 c2 else loop c2 c1 in
-      let p = {p with ppat_loc=loc} in
-      type_pat tps category p expected_ty
-        (* TODO: record 'extra' to remember about interval *)
   | Ppat_tuple (spl, closed) ->
       assert (closed = Open || List.length spl >= 2);
       Option.iter
@@ -8741,10 +8714,6 @@ let report_error ~loc env =
       Location.errorf ~loc
         "@[Only character and integer intervals are supported in \
          patterns.@]"
-  | Interval_too_large max ->
-      Location.errorf ~loc
-        "@[Integer intervals in patterns may contain at most %d values.@]"
-        max
   | Invalid_for_loop_index ->
       Location.errorf ~loc
         "@[Invalid for-loop index: only variables and %a are allowed.@]"
