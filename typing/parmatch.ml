@@ -151,7 +151,7 @@ let numeric_range_of_head (h : Patterns.Head.t) =
 
 let numeric_head_desc (r : Numeric.range) : Patterns.Head.desc =
   let c1, c2 = Numeric.bounds r in
-  if r.lo = r.hi then Patterns.Head.Constant c1
+  if Numeric.is_singleton r then Patterns.Head.Constant c1
   else Patterns.Head.Interval (c1, c2)
 
 let is_interval_head (h : Patterns.Head.t) =
@@ -188,7 +188,7 @@ let split_numeric_column ?(query = []) col =
    either included in or disjoint from every range of [col]. *)
 let query_pieces col hq =
   match numeric_range_of_head hq with
-  | Some r when r.lo < r.hi ->
+  | Some r when not (Numeric.is_singleton r) ->
       let cuts =
         Numeric.cuts
           (List.filter_map (fun ((h, _), _) -> numeric_range_of_head h) col)
@@ -226,8 +226,10 @@ let all_coherent column =
           | Const_float _
           | Const_string _), _ -> false
       end
-    | (Interval _ | Constant (Const_int _ | Const_char _)),
-      (Interval _ | Constant (Const_int _ | Const_char _)) -> begin
+    | (Interval _ | Constant (Const_int _ | Const_char _ | Const_int32 _
+                            | Const_int64 _ | Const_nativeint _)),
+      (Interval _ | Constant (Const_int _ | Const_char _ | Const_int32 _
+                            | Const_int64 _ | Const_nativeint _)) -> begin
         (* only reached when one of them is an interval *)
         match numeric_range_of_head hp1, numeric_range_of_head hp2 with
         | Some r1, Some r2 -> r1.kind = r2.kind
@@ -885,7 +887,9 @@ let full_match closing env =  match env with
           (fun (tag,f) ->
             row_field_repr f = Rabsent || List.mem tag fields)
           (row_fields row)
-  | Constant (Const_char _ | Const_int _) | Interval _ ->
+  | Constant (Const_char _ | Const_int _ | Const_int32 _ | Const_int64 _
+             | Const_nativeint _)
+  | Interval _ ->
       begin match numeric_range_of_head discr with
       | Some { kind; _ } ->
           let ranges =
@@ -1092,7 +1096,9 @@ let build_other ext env =
                     make_pat (Tpat_or (pat, p_res, None)) d.pat_type d.pat_env)
                   pat other_pats
             end
-      | Constant (Const_char _ | Const_int _) | Interval _ ->
+      | Constant (Const_char _ | Const_int _ | Const_int32 _ | Const_int64 _
+                 | Const_nativeint _)
+      | Interval _ ->
           begin match numeric_range_of_head d with
           | None -> Patterns.omega
           | Some { kind; _ } ->
@@ -1104,49 +1110,38 @@ let build_other ext env =
                      | _ -> None)
                   env
               in
-              let find kind =
-                match kind with
-                | Numeric.Int -> Numeric.find_outside Numeric.Int ranges
-                | Numeric.Char ->
-                    (* prefer printable characters *)
-                    let covered i =
-                      List.exists
-                        (fun (r : Numeric.range) -> r.lo <= i && i <= r.hi)
-                        ranges
-                    in
-                    let try_range (c1, c2) =
-                      let rec loop i =
-                        if i > Char.code c2 then None
-                        else if covered i then loop (i + 1)
-                        else Some i
-                      in
-                      loop (Char.code c1)
-                    in
-                    List.find_map try_range
-                      [ 'a', 'z' ; 'A', 'Z' ; '0', '9' ;
-                        ' ', '~' ; Char.chr 0 , Char.chr 255 ]
+              let find_char () =
+                (* prefer printable characters *)
+                let covered i =
+                  List.exists
+                    (fun (r : Numeric.range) ->
+                       Int64.compare r.lo i <= 0 && Int64.compare i r.hi <= 0)
+                    ranges
+                in
+                let try_range (c1, c2) =
+                  let rec loop i =
+                    if i > Char.code c2 then None
+                    else if covered (Int64.of_int i) then loop (i + 1)
+                    else Some (Int64.of_int i)
+                  in
+                  loop (Char.code c1)
+                in
+                List.find_map try_range
+                  [ 'a', 'z' ; 'A', 'Z' ; '0', '9' ;
+                    ' ', '~' ; Char.chr 0 , Char.chr 255 ]
               in
-              match find kind with
+              let found =
+                match kind with
+                | Numeric.Char -> find_char ()
+                | Numeric.Int | Numeric.Int32 | Numeric.Int64
+                | Numeric.Nativeint -> Numeric.find_outside kind ranges
+              in
+              match found with
               | Some i ->
                   make_pat (Tpat_constant (Numeric.to_constant kind i))
                     d.pat_type d.pat_env
               | None -> Patterns.omega
           end
-      | Constant Const_int32 _ ->
-          build_other_constant
-            (function Constant(Const_int32 i) -> i | _ -> assert false)
-            (function i -> Tpat_constant(Const_int32 i))
-            0l Int32.succ d env
-      | Constant Const_int64 _ ->
-          build_other_constant
-            (function Constant(Const_int64 i) -> i | _ -> assert false)
-            (function i -> Tpat_constant(Const_int64 i))
-            0L Int64.succ d env
-      | Constant Const_nativeint _ ->
-          build_other_constant
-            (function Constant(Const_nativeint i) -> i | _ -> assert false)
-            (function i -> Tpat_constant(Const_nativeint i))
-            0n Nativeint.succ d env
       | Constant Const_string _ ->
           build_other_constant
             (function Constant(Const_string (s, _, _)) -> String.length s
@@ -1928,7 +1923,8 @@ let rec lub p q = match p.pat_desc,q.pat_desc with
         | Some r ->
             let c1, c2 = Numeric.bounds r in
             let pat_desc =
-              if r.lo = r.hi then Tpat_constant c1 else Tpat_interval (c1, c2)
+              if Numeric.is_singleton r then Tpat_constant c1
+              else Tpat_interval (c1, c2)
             in
             { p with pat_desc }
         end

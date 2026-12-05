@@ -1446,12 +1446,15 @@ let can_group discr pat =
   | Constant (Const_int64 _), Constant (Const_int64 _)
   | Constant (Const_nativeint _), Constant (Const_nativeint _) ->
       true
-  | Interval (Const_int _, _),
-    (Interval (Const_int _, _) | Constant (Const_int _))
-  | Constant (Const_int _), Interval (Const_int _, _)
-  | Interval (Const_char _, _),
-    (Interval (Const_char _, _) | Constant (Const_char _))
-  | Constant (Const_char _), Interval (Const_char _, _) ->
+  | (Interval _ | Constant _), (Interval _ | Constant _)
+    when (let range = function
+            | Constant c -> Numeric.of_constants c c
+            | Interval (c1, c2) -> Numeric.of_constants c1 c2
+            | _ -> None
+          in
+          match range discr.pat_desc, range (Simple.head pat).pat_desc with
+          | Some r1, Some r2 -> r1.kind = r2.kind
+          | _ -> false) ->
       true
   | Construct { cstr_tag = Cstr_extension (p1, _) },
     Construct { cstr_tag = Cstr_extension (p2, _) }
@@ -1679,7 +1682,8 @@ let rec cut_numeric_pat cuts (p : Typedtree.pattern) : Typedtree.pattern =
           let seg (s : Numeric.range) =
             let c1, c2 = Numeric.bounds s in
             let pat_desc =
-              if s.lo = s.hi then Tpat_constant c1 else Tpat_interval (c1, c2)
+              if Numeric.is_singleton s then Tpat_constant c1
+              else Tpat_interval (c1, c2)
             in
             { p with pat_desc }
           in
@@ -3373,7 +3377,7 @@ let get_key_numeric = function
 let divide_numeric ctx m =
   divide
     get_expr_args_constant
-    (fun (k1 : Numeric.kind * int * int) k2 -> k1 = k2)
+    (fun (k1 : Numeric.kind * int64 * int64) k2 -> k1 = k2)
     get_key_numeric
     get_pat_args_constant ctx m
 
@@ -3429,6 +3433,59 @@ let as_interval_ranges fail ~low ~high ranges =
           ((lo0, hi_last), (Array.of_list (merge intervals), store))
     )
 
+(* Boxed integers cannot be switched upon: build a balanced tree of
+   comparisons on the sorted disjoint ranges. *)
+let make_range_test_tree loc kind fail arg range_lambda_list =
+  let bi =
+    match (kind : Numeric.kind) with
+    | Int32 -> Pint32
+    | Int64 -> Pint64
+    | Nativeint -> Pnativeint
+    | Int | Char -> assert false
+  in
+  let const n = lambda_of_const (Numeric.to_constant kind n) in
+  let cmp c n = Lprim (Pbintcomp (bi, c), [ arg; const n ], loc) in
+  let leaf ((_, lo, hi), act) =
+    match fail with
+    | None -> act
+    | Some fail -> (
+        let cond =
+          if Int64.equal lo hi then
+            Some (cmp Ceq lo)
+          else
+            let lower =
+              if Int64.equal lo (Numeric.min_of kind) then None
+              else Some (cmp Cge lo)
+            in
+            let upper =
+              if Int64.equal hi (Numeric.max_of kind) then None
+              else Some (cmp Cle hi)
+            in
+            match lower, upper with
+            | Some l, Some u -> Some (Lprim (Psequand, [ l; u ], loc))
+            | (Some _ as c), None | None, (Some _ as c) -> c
+            | None, None -> None
+        in
+        match cond with
+        | Some cond -> Lifthenelse (cond, act, fail)
+        | None -> act
+      )
+  in
+  let rec build = function
+    | [] -> assert false
+    | [ r ] -> leaf r
+    | l ->
+        let half = List.length l / 2 in
+        let left = List.filteri (fun i _ -> i < half) l in
+        let right = List.filteri (fun i _ -> i >= half) l in
+        let (_, first_right, _), _ = List.hd right in
+        Lifthenelse (cmp Clt first_right, build left, build right)
+  in
+  build
+    (List.sort
+       (fun ((_, a, _), _) ((_, b, _), _) -> Int64.compare a b)
+       range_lambda_list)
+
 let combine_numeric loc arg partial ctx def
     (range_lambda_list, total, _pats) =
   let fail, local_jumps = mk_failaction_neg partial ctx def in
@@ -3437,13 +3494,24 @@ let combine_numeric loc arg partial ctx def
     | ((kind, _, _), _) :: _ -> kind
     | [] -> assert false
   in
-  let ranges =
-    List.map (fun ((_, lo, hi), act) -> (lo, hi, act)) range_lambda_list in
-  let edges, (cases, actions) =
-    as_interval_ranges fail ~low:(Numeric.min_of kind)
-      ~high:(Numeric.max_of kind) ranges
+  let lambda1 =
+    match (kind : Numeric.kind) with
+    | Int | Char ->
+        let ranges =
+          List.map
+            (fun ((_, lo, hi), act) -> (Int64.to_int lo, Int64.to_int hi, act))
+            range_lambda_list
+        in
+        let edges, (cases, actions) =
+          as_interval_ranges fail
+            ~low:(Int64.to_int (Numeric.min_of kind))
+            ~high:(Int64.to_int (Numeric.max_of kind))
+            ranges
+        in
+        Switcher.zyva loc edges arg cases actions
+    | Int32 | Int64 | Nativeint ->
+        make_range_test_tree loc kind fail arg range_lambda_list
   in
-  let lambda1 = Switcher.zyva loc edges arg cases actions in
   (lambda1, Jumps.union local_jumps total)
 
 let split_cases tag_lambda_list =
@@ -4268,7 +4336,8 @@ and do_compile_matching ~scopes repr partial ctx pmh =
           compile_test
             divide_numeric
             (combine_numeric ploc arg arg_partial)
-      | Constant (Const_int _ | Const_char _)
+      | Constant (Const_int _ | Const_char _ | Const_int32 _ | Const_int64 _
+                 | Const_nativeint _)
         when List.exists
                (fun ((p, _), _) ->
                   match p.pat_desc with `Interval _ -> true | _ -> false)

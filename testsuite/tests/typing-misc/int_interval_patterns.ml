@@ -49,6 +49,51 @@ let nested = function Some (4 .. 1) -> 1 | Some _ -> 2 | None -> 3
 val nested : int option -> int = <fun>
 |}]
 
+(* int32, int64 and nativeint intervals *)
+
+let i32 = function -2147483648l .. -1l -> "neg" | 0l .. 2147483647l -> "nonneg"
+let i64 = function
+  | -9223372036854775808L .. -1L -> "neg"
+  | 0L .. 9223372036854775807L -> "nonneg"
+let nat = function 1n .. 5n -> 1 | 4n .. 9n -> 2 | _ -> 0
+[%%expect{|
+val i32 : int32 -> string = <fun>
+val i64 : int64 -> string = <fun>
+val nat : nativeint -> int = <fun>
+|}]
+
+let l = [i32 Int32.min_int; i32 (-1l); i32 0l; i32 Int32.max_int;
+         i64 Int64.min_int; i64 0L; i64 Int64.max_int;
+         string_of_int (nat 0n); string_of_int (nat 5n);
+         string_of_int (nat 6n); string_of_int (nat 10n)]
+[%%expect{|
+val l : string list =
+  ["neg"; "neg"; "nonneg"; "nonneg"; "neg"; "nonneg"; "nonneg"; "0"; "1";
+   "2"; "0"]
+|}]
+
+let almost64 = function
+  | -9223372036854775808L .. -1L -> "neg"
+  | 1L .. 9223372036854775807L -> "pos"
+[%%expect{|
+Lines 1-3, characters 15-39:
+1 | ...............function
+2 |   | -9223372036854775808L .. -1L -> "neg"
+3 |   | 1L .. 9223372036854775807L -> "pos"
+Warning 8 [partial-match]: this pattern-matching is not exhaustive.
+  Here is an example of a case that is not matched: "0L"
+
+val almost64 : int64 -> string = <fun>
+|}]
+
+let mixed_kinds = function 1l .. 3L -> 0 | _ -> 1
+[%%expect{|
+Line 1, characters 33-35:
+1 | let mixed_kinds = function 1l .. 3L -> 0 | _ -> 1
+                                     ^^
+Error: Only character and integer intervals are supported in patterns.
+|}]
+
 (* Errors *)
 
 (* Ranges are never enumerated: very large ranges are fine, and the whole

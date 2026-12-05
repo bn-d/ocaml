@@ -2259,16 +2259,16 @@ and type_pat_aux
          the bounds may be given in either order. *)
       let bound c =
         match constant_or_raise !!penv c.pconst_loc c with
-        | (Const_int _ | Const_char _) as k -> k
+        | (Const_int _ | Const_char _ | Const_int32 _ | Const_int64 _
+          | Const_nativeint _) as k -> k
         | _ -> Error.log_and_raise c.pconst_loc !!penv Invalid_interval
       in
       let k1 = bound c1 in
       let k2 = bound c2 in
       let lo, hi =
-        match k1, k2 with
-        | Const_int a, Const_int b -> if a <= b then k1, k2 else k2, k1
-        | Const_char a, Const_char b -> if a <= b then k1, k2 else k2, k1
-        | _ -> Error.log_and_raise c2.pconst_loc !!penv Invalid_interval
+        match Patterns.Numeric.of_constants k1 k2 with
+        | Some r -> if Int64.compare r.lo r.hi <= 0 then k1, k2 else k2, k1
+        | None -> Error.log_and_raise c2.pconst_loc !!penv Invalid_interval
       in
       rvp @@ solve_expected {
         pat_desc = Tpat_interval (lo, hi);

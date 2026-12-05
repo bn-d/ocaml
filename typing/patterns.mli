@@ -20,20 +20,21 @@ open Types
 open Data_types
 
 module Numeric : sig
-  (** Integer and character constants and intervals, viewed as closed ranges
-      of machine integers. *)
+  (** Numeric (int, char, int32, int64 and nativeint) constants and
+      intervals, viewed as closed ranges of integers. *)
 
-  type kind = Int | Char
+  type kind = Int | Char | Int32 | Int64 | Nativeint
 
-  type range = { kind : kind; lo : int; hi : int }
+  type range = { kind : kind; lo : int64; hi : int64 }
 
-  val min_of : kind -> int
-  val max_of : kind -> int
+  val min_of : kind -> int64
+  val max_of : kind -> int64
 
   val of_constants : constant -> constant -> range option
   val of_pat_desc : 'k pattern_desc -> range option
-  val to_constant : kind -> int -> constant
+  val to_constant : kind -> int64 -> constant
   val bounds : range -> constant * constant
+  val is_singleton : range -> bool
 
   val overlap : range -> range -> bool
 
@@ -42,15 +43,15 @@ module Numeric : sig
 
   val inter : range -> range -> range option
 
-  val cuts : range list -> int list
+  val cuts : range list -> int64 list
   (** Sorted start points of the elementary ranges of a set of ranges. *)
 
-  val split : int list -> range -> range list
+  val split : int64 list -> range -> range list
   (** [split (cuts rs) r] cuts [r] into ranges that are, for each element of
       [rs], either included in it or disjoint from it. *)
 
   val covers_all : kind -> range list -> bool
-  val find_outside : kind -> range list -> int option
+  val find_outside : kind -> range list -> int64 option
 end
 
 val omega : pattern

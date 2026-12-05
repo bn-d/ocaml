@@ -1,8 +1,8 @@
 File "invalid_interval_and_invalid_for_loop_index.ml", line 1:
 Error: Multiple errors were encountered
-File "invalid_interval_and_invalid_for_loop_index.ml", line 11, characters 4-6:
-11 |   | 0l .. 10l -> ()
-         ^^
+File "invalid_interval_and_invalid_for_loop_index.ml", line 11, characters 4-7:
+11 |   | 0.5 .. 1.5 -> ()
+         ^^^
   Only character and integer intervals are supported in patterns.
 File "invalid_interval_and_invalid_for_loop_index.ml", line 13, characters 8-13:
 13 |       | "foo" .. "bar" -> ()
