@@ -385,6 +385,15 @@ let constant_desc f = function
 
 let constant f const = constant_desc f const.pconst_desc
 
+(* A constant as it appears in the bounds of an interval pattern, where the
+   grammar expects a [signed_constant], hence no parentheses around negative
+   numbers. *)
+let signed_constant f const =
+  match const.pconst_desc with
+  | Pconst_integer (i, None) | Pconst_float (i, None) -> pp f "%s" i
+  | Pconst_integer (i, Some m) | Pconst_float (i, Some m) -> pp f "%s%c" i m
+  | Pconst_char _ | Pconst_string _ -> constant f const
+
 (* trailing space*)
 let mutable_flag f = function
   | Immutable -> ()
@@ -675,7 +684,7 @@ and simple_pattern ctxt (f:Format.formatter) (x:pattern) : unit =
         end
     | Ppat_tuple (l,c) -> tuple_pattern ctxt f l c
     | Ppat_constant (c) -> pp f "%a" constant c
-    | Ppat_interval (c1, c2) -> pp f "%a..%a" constant c1 constant c2
+    | Ppat_interval (c1, c2) -> pp f "%a .. %a" signed_constant c1 signed_constant c2
     | Ppat_variant (l,None) ->  pp f "`%a" ident_of_name l
     | Ppat_constraint (p, ct) ->
         pp f "@[<2>(%a@;:@;%a)@]" (pattern1 ctxt) p (core_type ctxt) ct

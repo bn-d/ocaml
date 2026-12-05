@@ -94,8 +94,6 @@ Line 1, characters 33-35:
 Error: Only character and integer intervals are supported in patterns.
 |}]
 
-(* Errors *)
-
 (* Overlapping ranges: the first matching case wins *)
 
 let overlap = function
