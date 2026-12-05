@@ -2436,7 +2436,8 @@ let rec simplify_first_amb_col_raw = function
         Ident.Set.empty varsets
         ~add_column p ps (simplify_first_amb_col_raw rem)
 
-let simplify_first_amb_col m = split_numeric_column (simplify_first_amb_col_raw m)
+let simplify_first_amb_col m =
+  split_numeric_column (simplify_first_amb_col_raw m)
 
 (* Compute stable bindings *)
 

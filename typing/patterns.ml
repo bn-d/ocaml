@@ -90,7 +90,8 @@ module Numeric = struct
   let split cuts r =
     let rec go start = function
       | c :: rest when c <= start -> go start rest
-      | c :: rest when c <= r.hi -> { r with lo = start; hi = c - 1 } :: go c rest
+      | c :: rest when c <= r.hi ->
+          { r with lo = start; hi = c - 1 } :: go c rest
       | _ -> [ { r with lo = start } ]
     in
     go r.lo cuts

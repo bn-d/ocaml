@@ -5,6 +5,12 @@ Working version
 
 ### Language features:
 
+- #XXXXX: Allow integer and character interval patterns `lo .. hi` (both
+  bounds inclusive) on `int` literals, in addition to `char` literals, and
+  handle intervals natively in exhaustiveness checking and match
+  compilation instead of expanding them into or-patterns of constants.
+  (Boning, review by ...)
+
 ### Runtime system:
 
 - #15049: Add a runtime events lifecycle event EV_PROCESS_CREATE, emitted on
