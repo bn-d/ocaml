@@ -886,10 +886,17 @@ let full_match closing env =  match env with
             row_field_repr f = Rabsent || List.mem tag fields)
           (row_fields row)
   | Constant (Const_char _ | Const_int _) | Interval _ ->
-      let ranges =
-        List.filter_map (fun (d, _) -> numeric_range_of_head d) env in
       begin match numeric_range_of_head discr with
-      | Some { kind; _ } -> Numeric.covers_all kind ranges
+      | Some { kind; _ } ->
+          let ranges =
+            List.filter_map
+              (fun (d, _) ->
+                 match numeric_range_of_head d with
+                 | Some r when r.kind = kind -> Some r
+                 | _ -> None)
+              env
+          in
+          Numeric.covers_all kind ranges
       | None -> false
       end
   | Constant _
@@ -1086,11 +1093,17 @@ let build_other ext env =
                   pat other_pats
             end
       | Constant (Const_char _ | Const_int _) | Interval _ ->
-          let ranges =
-            List.filter_map (fun (p, _) -> numeric_range_of_head p) env in
           begin match numeric_range_of_head d with
           | None -> Patterns.omega
           | Some { kind; _ } ->
+              let ranges =
+                List.filter_map
+                  (fun (p, _) ->
+                     match numeric_range_of_head p with
+                     | Some r when r.kind = kind -> Some r
+                     | _ -> None)
+                  env
+              in
               let find kind =
                 match kind with
                 | Numeric.Int -> Numeric.find_outside Numeric.Int ranges

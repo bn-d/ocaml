@@ -81,6 +81,8 @@ module Numeric = struct
 
   (* sorted start points of the elementary ranges *)
   let cuts ranges =
+    (* ranges of both kinds may be given; the cut points of each kind only
+       matter for ranges of that kind, and extra cuts are harmless *)
     List.concat_map
       (fun r -> r.lo :: (if r.hi < max_of r.kind then [r.hi + 1] else []))
       ranges
