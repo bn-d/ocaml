@@ -224,6 +224,7 @@ end = struct
         p
     | Tpat_alias (q, id, s, uid, ty) ->
         { p with pat_desc = Tpat_alias (simpl_under_orpat q, id, s, uid, ty) }
+    | Tpat_interval _ -> simpl_under_orpat (unfold_interval p)
     | Tpat_or (p1, p2, o) ->
         let p1, p2 = (simpl_under_orpat p1, simpl_under_orpat p2) in
         if le_pat p1 p2 then
@@ -646,6 +647,7 @@ let rec flatten_pat_line size p k =
   match p.pat_desc with
   | Tpat_any | Tpat_var _ -> Patterns.omegas size :: k
   | Tpat_tuple args -> (List.map snd args) :: k
+  | Tpat_interval _ -> flatten_pat_line size (unfold_interval p) k
   | Tpat_or (p1, p2, _) ->
       flatten_pat_line size p1 (flatten_pat_line size p2 k)
   | Tpat_alias (p, _, _, _, _) ->

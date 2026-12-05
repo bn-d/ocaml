@@ -287,7 +287,6 @@ let pat
   | Tpat_lazy p -> sub.pat sub p
   | Tpat_value p -> sub.pat sub (p :> pattern)
   | Tpat_exception p -> sub.pat sub p
-  (* BND-TODO: TBD *)
   | Tpat_interval _ -> ()
   | Tpat_or (p1, p2, _) ->
       sub.pat sub p1;

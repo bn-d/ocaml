@@ -61,7 +61,6 @@ module Simple = struct
         (Longident.t loc * label_description * pattern) list * closed_flag
     | `Array of mutable_flag * pattern list
     | `Lazy of pattern
-    | `Interval of constant * constant
   ]
 
   type pattern = view pattern_data
@@ -106,10 +105,18 @@ module General = struct
     | Tpat_array (am,ps) -> `Array (am, ps)
     | Tpat_or (p, q, row_desc) -> `Or (p, q, row_desc)
     | Tpat_lazy p -> `Lazy p
-    | Tpat_interval (cst1, cst2) -> `Interval (cst1, cst2)
+    | Tpat_interval _ ->
+       (* Intervals are desugared in [view], which has access to the
+          enclosing pattern. *)
+       assert false
 
+  (* Intervals are viewed as or-patterns; the typechecker bounds their size. *)
   let view p : pattern =
-    { p with pat_desc = view_desc p.pat_desc }
+    match p.pat_desc with
+    | Tpat_interval _ ->
+        let q = Typedtree.unfold_interval p in
+        { q with pat_desc = view_desc q.pat_desc }
+    | _ -> { p with pat_desc = view_desc p.pat_desc }
 
   let erase_desc = function
     | `Any -> Tpat_any
@@ -126,7 +133,6 @@ module General = struct
     | `Array (am, ps) -> Tpat_array (am, ps)
     | `Or (p, q, row_desc) -> Tpat_or (p, q, row_desc)
     | `Lazy p -> Tpat_lazy p
-    | `Interval (cst1, cst2) -> Tpat_interval (cst1, cst2)
 
   let erase p : Typedtree.pattern =
     { p with pat_desc = erase_desc p.pat_desc }
@@ -153,7 +159,6 @@ module Head : sig
           type_row : unit -> row_desc; }
     | Array of mutable_flag * int
     | Lazy
-    | Interval of constant * constant
 
   type t = desc pattern_data
 
@@ -181,7 +186,6 @@ end = struct
              hence the (unit -> ...) delay *)
     | Array of mutable_flag * int
     | Lazy
-    | Interval of constant * constant
 
   type t = desc pattern_data
 
@@ -213,7 +217,6 @@ end = struct
           Record lbls, pats
       | `Lazy p ->
           Lazy, [p]
-      | `Interval (c1, c2) -> Interval (c1, c2), []
     in
     let desc, pats = deconstruct_desc q.pat_desc in
     { q with pat_desc = desc }, pats
@@ -228,8 +231,6 @@ end = struct
       | Record l -> List.length l
       | Variant { has_arg; _ } -> if has_arg then 1 else 0
       | Lazy -> 1
-      (* BND-TODO: TBD *)
-      | Interval _ -> 0
 
   let to_omega_pattern t =
     let pat_desc =
@@ -255,7 +256,6 @@ end = struct
             ) lbls
           in
           Tpat_record (lst, Closed)
-      | Interval (c1, c2) -> Tpat_interval (c1, c2)
     in
     { t with
       pat_desc;

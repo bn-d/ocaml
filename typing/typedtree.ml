@@ -765,7 +765,6 @@ let shallow_iter_pattern_desc
   | Tpat_any
   | Tpat_var _
   | Tpat_constant _
-  (* BND-TODO: TBD*)
   | Tpat_interval _ -> ()
   | Tpat_value p -> f.f p
   | Tpat_exception p -> f.f p
@@ -793,7 +792,6 @@ let shallow_map_pattern_desc
   | Tpat_constant _
   | Tpat_any
   | Tpat_variant (_,None,_)
-  (* BND-TODO: TBD*)
   | Tpat_interval _
   -> d
   | Tpat_value p -> Tpat_value (f.f p)
@@ -959,3 +957,16 @@ let remove_module_constraint me =
   match me.mod_desc with
   | Tmod_constraint (me, _, _, _) -> me
   | _ -> me
+
+(* [lo .. hi] is unfolded into the or-pattern [lo | (lo+1) .. hi]. *)
+let unfold_interval p =
+  match p.pat_desc with
+  | Tpat_interval (Const_int lo, Const_int hi) ->
+      let const n = { p with pat_desc = Tpat_constant (Const_int n) } in
+      if lo >= hi then const lo
+      else
+        let rest =
+          { p with pat_desc = Tpat_interval (Const_int (lo + 1), Const_int hi) }
+        in
+        { p with pat_desc = Tpat_or (const lo, rest, None) }
+  | _ -> p

@@ -330,7 +330,6 @@ let pat
        (as_computation_pattern (sub.pat sub (p :> pattern))).pat_desc
     | Tpat_exception p ->
        Tpat_exception (sub.pat sub p)
-       (* BND-TODO: TBD *)
        | Tpat_interval _ -> x.pat_desc
     | Tpat_or (p1, p2, rd) ->
         Tpat_or (sub.pat sub p1, sub.pat sub p2, rd)
