@@ -293,6 +293,8 @@ and pattern : type k . _ -> _ -> k general_pattern -> unit = fun i ppf x ->
   | Tpat_value p ->
       line i ppf "Tpat_value\n";
       pattern i ppf (p :> pattern);
+  | Tpat_interval (c1, c2) ->
+      line i ppf "Tpat_interval %a .. %a\n" fmt_constant c1 fmt_constant c2;
   | Tpat_or (p1, p2, _) ->
       line i ppf "Tpat_or\n";
       pattern i ppf p1;

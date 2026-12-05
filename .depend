@@ -1929,6 +1929,7 @@ typing/typecore.cmo : \
     typing/predef.cmi \
     parsing/pprintast.cmi \
     typing/persistent_env.cmi \
+    typing/patterns.cmi \
     typing/path.cmi \
     parsing/parsetree.cmi \
     typing/parmatch.cmi \
@@ -1967,6 +1968,7 @@ typing/typecore.cmx : \
     typing/predef.cmx \
     parsing/pprintast.cmx \
     typing/persistent_env.cmx \
+    typing/patterns.cmx \
     typing/path.cmx \
     parsing/parsetree.cmi \
     typing/parmatch.cmx \

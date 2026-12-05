@@ -8,7 +8,7 @@
 *)
 
 let foo x = function
-  | 0 .. 10 -> ()
+  | 0.5 .. 1.5 -> ()
   | _ -> begin match x with
       | "foo" .. "bar" -> ()
       | _ ->

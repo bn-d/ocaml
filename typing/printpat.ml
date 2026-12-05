@@ -114,6 +114,8 @@ let rec pretty_val : type k . _ -> k general_pattern -> _ = fun ppf v ->
       fprintf ppf "%a" pretty_val (v :> pattern)
   | Tpat_exception v ->
       fprintf ppf "@[<2>exception@ %a@]" pretty_arg v
+  | Tpat_interval (c1, c2) ->
+      fprintf ppf "@[%s .. %s@]" (pretty_const c1) (pretty_const c2)
   | Tpat_or _ ->
       fprintf ppf "@[(%a)@]" pretty_or v
 

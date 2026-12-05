@@ -92,6 +92,8 @@ open Asttypes
 open Types
 open Data_types
 open Typedtree
+
+module Numeric = Patterns.Numeric
 open Lambda
 open Parmatch
 open Printpat.Compat
@@ -262,8 +264,8 @@ end = struct
           | `Or _ as or_view -> stop orpat or_view
           | other_view -> continue orpat other_view
         )
-      | ( `Constant _ | `Tuple _ | `Construct _ | `Variant _ | `Array _
-        | `Lazy _ ) as view ->
+      | ( `Constant _ | `Interval _ | `Tuple _ | `Construct _ | `Variant _
+        | `Array _ | `Lazy _ ) as view ->
           stop p view
     in
     aux cl
@@ -297,6 +299,7 @@ end = struct
       match p.pat_desc with
       | `Any -> `Any
       | `Constant cst -> `Constant cst
+      | `Interval (c1, c2) -> `Interval (c1, c2)
       | `Tuple ps ->
           `Tuple (List.map (fun (label, p) -> label, alpha_pat env p) ps)
       | `Construct (cstr, cst_descr, args) ->
@@ -437,11 +440,26 @@ let matcher discr (p : Simple.pattern) rem =
   let open Patterns.Head in
   match (discr.pat_desc, ph.pat_desc) with
   | Any, _ -> rem
-  | ( ( Constant _ | Construct _ | Variant _ | Lazy | Array _ | Record _
-      | Tuple _ ),
+  | ( ( Constant _ | Interval _ | Construct _ | Variant _ | Lazy | Array _
+      | Record _ | Tuple _ ),
       Any ) ->
       omegas @ rem
   | Constant cst, Constant cst' -> yesif (const_compare cst cst' = 0)
+  | (Interval _ | Constant _), (Interval _ | Constant _) -> begin
+      (* Numeric heads of a given column are cut so that they are equal or
+         disjoint (see [cut_first_column]); the context may however hold
+         ranges that were not cut against [discr], hence we only check that
+         they overlap, which is conservative. *)
+      let range = function
+        | Constant c -> Numeric.of_constants c c
+        | Interval (c1, c2) -> Numeric.of_constants c1 c2
+        | _ -> None
+      in
+      match range discr.pat_desc, range ph.pat_desc with
+      | Some r1, Some r2 -> yesif (Numeric.overlap r1 r2)
+      | _ -> no ()
+    end
+  | Interval _, _ | _, Interval _ -> no ()
   | Constant _, (Construct _ | Variant _ | Lazy | Array _ | Record _ | Tuple _)
     ->
       no ()
@@ -707,6 +725,8 @@ module Default_environment : sig
 
   val pop_column : t -> t
 
+  val first_column : t -> pattern list
+
   val pop_compat : pattern -> t -> t
 
   val flatten : int -> t -> t
@@ -840,6 +860,12 @@ end = struct
 
   let specialize head def =
     specialize_ (Patterns.Head.arity head) (matcher head) def
+
+  let first_column def =
+    List.concat_map
+      (fun (_, matrix) ->
+         List.filter_map (function p :: _ -> Some p | [] -> None) matrix)
+      def.env
 
   let pop_column def = specialize_ 0 (fun _p rem -> rem) def
 
@@ -1420,6 +1446,16 @@ let can_group discr pat =
   | Constant (Const_int64 _), Constant (Const_int64 _)
   | Constant (Const_nativeint _), Constant (Const_nativeint _) ->
       true
+  | (Interval _ | Constant _), (Interval _ | Constant _)
+    when (let range = function
+            | Constant c -> Numeric.of_constants c c
+            | Interval (c1, c2) -> Numeric.of_constants c1 c2
+            | _ -> None
+          in
+          match range discr.pat_desc, range (Simple.head pat).pat_desc with
+          | Some r1, Some r2 -> r1.kind = r2.kind
+          | _ -> false) ->
+      true
   | Construct { cstr_tag = Cstr_extension (p1, _) },
     Construct { cstr_tag = Cstr_extension (p2, _) }
     ->
@@ -1441,6 +1477,7 @@ let can_group discr pat =
       | Constant
           ( Const_int _ | Const_char _ | Const_string _ | Const_float _
           | Const_int32 _ | Const_int64 _ | Const_nativeint _ )
+      | Interval _
       | Construct _ | Tuple _ | Record _ | Array _ | Variant _ | Lazy ) ) ->
       false
 
@@ -1599,7 +1636,97 @@ let as_matrix cases =
 
 *)
 
+(* Numeric ranges (integer and character constants and intervals).
+
+   The compilation of a switch on numbers needs the heads of a column to be
+   equal or disjoint. When the first column of a matrix (or of one of the
+   matrices of its default environment) contains an interval, we therefore
+   cut every numeric pattern of the matrix at the boundaries of all the
+   ranges of the column, replacing it by an or-pattern of the resulting
+   "elementary" ranges: the usual treatment of or-patterns then takes care of
+   sharing the action. This is the counterpart of
+   [Parmatch.split_numeric_column], and, as there, no range is ever
+   enumerated value by value.
+   Columns without intervals are not modified. *)
+
+let rec has_interval_pat (p : Typedtree.pattern) =
+  match p.pat_desc with
+  | Tpat_interval _ -> true
+  | Tpat_or (p1, p2, _) -> has_interval_pat p1 || has_interval_pat p2
+  | Tpat_alias (p, _, _, _, _) -> has_interval_pat p
+  | _ -> false
+
+let rec numeric_ranges_of_pat (p : Typedtree.pattern) acc =
+  match p.pat_desc with
+  | Tpat_or (p1, p2, _) ->
+      numeric_ranges_of_pat p1 (numeric_ranges_of_pat p2 acc)
+  | Tpat_alias (p, _, _, _, _) -> numeric_ranges_of_pat p acc
+  | _ -> (
+      match Numeric.of_pat_desc p.pat_desc with
+      | Some r -> r :: acc
+      | None -> acc
+    )
+
+let rec cut_numeric_pat cuts (p : Typedtree.pattern) : Typedtree.pattern =
+  match p.pat_desc with
+  | Tpat_or (p1, p2, o) ->
+      { p with
+        pat_desc = Tpat_or (cut_numeric_pat cuts p1, cut_numeric_pat cuts p2, o)
+      }
+  | Tpat_alias (q, id, s, uid, ty) ->
+      { p with pat_desc = Tpat_alias (cut_numeric_pat cuts q, id, s, uid, ty) }
+  | _ -> (
+      match Numeric.of_pat_desc p.pat_desc with
+      | None -> p
+      | Some r -> (
+          let seg (s : Numeric.range) =
+            let c1, c2 = Numeric.bounds s in
+            let pat_desc =
+              if Numeric.is_singleton s then Tpat_constant c1
+              else Tpat_interval (c1, c2)
+            in
+            { p with pat_desc }
+          in
+          match List.rev_map seg (Numeric.split cuts r) with
+          | [] -> p
+          | last :: rev_before ->
+              List.fold_left
+                (fun acc q -> { p with pat_desc = Tpat_or (q, acc, None) })
+                last rev_before
+        )
+    )
+
+let cut_first_column (cls : Half_simple.clause list) def :
+    Half_simple.clause list =
+  let pats = List.map (fun ((p, _), _) -> General.erase p) cls in
+  let def_pats = Default_environment.first_column def in
+  if not (List.exists has_interval_pat pats
+          || List.exists has_interval_pat def_pats)
+  then cls
+  else begin
+    let cuts =
+      Numeric.cuts
+        (List.fold_left
+           (fun acc p -> numeric_ranges_of_pat p acc)
+           [] (pats @ def_pats))
+    in
+    List.map
+      (fun (((p, ps), action) as cl) ->
+         match p.pat_desc with
+         | `Interval _ | `Constant _ | `Or _ -> (
+             let q = cut_numeric_pat cuts (General.erase p) in
+             let q = General.view q in
+             match q.pat_desc with
+             | #Half_simple.view as view ->
+                 (({ q with pat_desc = view }, ps), action)
+             | _ -> cl
+           )
+         | _ -> cl)
+      cls
+  end
+
 let rec split_or (cls : Half_simple.clause list) args def =
+  let cls = cut_first_column cls def in
   let rec do_split (rev_before : Simple.clause list) rev_ors rev_no = function
     | [] ->
         cons_next (List.rev rev_before) (List.rev rev_ors) (List.rev rev_no)
@@ -3236,6 +3363,157 @@ let combine_constant loc arg cst partial ctx def
   in
   (lambda1, Jumps.union local_jumps total)
 
+(* Matching against ranges: the heads of the matrix have been cut so that they
+   are equal or disjoint, see [cut_first_column]. *)
+
+let get_key_numeric = function
+  | { pat_desc = (Tpat_constant _ | Tpat_interval _) as desc } -> (
+      match Numeric.of_pat_desc desc with
+      | Some { kind; lo; hi } -> (kind, lo, hi)
+      | None -> assert false
+    )
+  | p -> fatal_errorf "BAD(divide_numeric): %a" pretty_pat p
+
+let divide_numeric ctx m =
+  divide
+    get_expr_args_constant
+    (fun (k1 : Numeric.kind * int64 * int64) k2 -> k1 = k2)
+    get_key_numeric
+    get_pat_args_constant ctx m
+
+(* [as_interval_ranges] is the counterpart of [as_interval] for sorted
+   disjoint ranges [(lo, hi, action)] instead of single keys. *)
+let as_interval_ranges fail ~low ~high ranges =
+  let ranges =
+    List.sort (fun (l1, _, _) (l2, _, _) -> compare l1 l2) ranges
+  in
+  let store = StoreExp.mk_store () in
+  let rec merge = function
+    | (l1, h1, a1) :: (l2, h2, a2) :: rem
+      when a1 = a2 && h1 < max_int && h1 + 1 = l2 ->
+        merge ((l1, h2, a1) :: rem)
+    | x :: rem -> x :: merge rem
+    | [] -> []
+  in
+  match fail with
+  | Some fail ->
+      let fail_index = store.act_store () fail in
+      assert (fail_index = 0);
+      (* cover [low; high], missing values going to [fail] *)
+      let rec cover cur = function
+        | [] -> if cur <= high then [ (cur, high, 0) ] else []
+        | (lo, hi, act) :: rem ->
+            let index = store.act_store () act in
+            let gap = if cur < lo then [ (cur, lo - 1, 0) ] else [] in
+            gap
+            @ ((lo, hi, index)
+               :: (if hi >= high then [] else cover (hi + 1) rem))
+      in
+      ((low, high), (Array.of_list (merge (cover low ranges)), store))
+  | None -> (
+      match ranges with
+      | [] -> assert false
+      | (lo0, _, act0) :: _ ->
+          let rec some_hole = function
+            | [] | [ _ ] -> false
+            | (_, h, _) :: ((l, _, _) :: _ as rem) -> l > h + 1 || some_hole rem
+          in
+          let index0 =
+            (* the first action is used for unreachable holes *)
+            if some_hole ranges then store.act_store_shared () act0
+            else store.act_store () act0
+          in
+          assert (index0 = 0);
+          let intervals =
+            List.map
+              (fun (lo, hi, act) -> (lo, hi, store.act_store () act))
+              ranges
+          in
+          let hi_last = List.fold_left (fun _ (_, h, _) -> h) lo0 ranges in
+          ((lo0, hi_last), (Array.of_list (merge intervals), store))
+    )
+
+(* Boxed integers cannot be switched upon: build a balanced tree of
+   comparisons on the sorted disjoint ranges. *)
+let make_range_test_tree loc kind fail arg range_lambda_list =
+  let bi =
+    match (kind : Numeric.kind) with
+    | Int32 -> Pint32
+    | Int64 -> Pint64
+    | Nativeint -> Pnativeint
+    | Int | Char -> assert false
+  in
+  let const n = lambda_of_const (Numeric.to_constant kind n) in
+  let cmp c n = Lprim (Pbintcomp (bi, c), [ arg; const n ], loc) in
+  let leaf ((_, lo, hi), act) =
+    match fail with
+    | None -> act
+    | Some fail -> (
+        let cond =
+          if Int64.equal lo hi then
+            Some (cmp Ceq lo)
+          else
+            let lower =
+              if Int64.equal lo (Numeric.min_of kind) then None
+              else Some (cmp Cge lo)
+            in
+            let upper =
+              if Int64.equal hi (Numeric.max_of kind) then None
+              else Some (cmp Cle hi)
+            in
+            match lower, upper with
+            | Some l, Some u -> Some (Lprim (Psequand, [ l; u ], loc))
+            | (Some _ as c), None | None, (Some _ as c) -> c
+            | None, None -> None
+        in
+        match cond with
+        | Some cond -> Lifthenelse (cond, act, fail)
+        | None -> act
+      )
+  in
+  let rec build = function
+    | [] -> assert false
+    | [ r ] -> leaf r
+    | l ->
+        let half = List.length l / 2 in
+        let left = List.filteri (fun i _ -> i < half) l in
+        let right = List.filteri (fun i _ -> i >= half) l in
+        let (_, first_right, _), _ = List.hd right in
+        Lifthenelse (cmp Clt first_right, build left, build right)
+  in
+  build
+    (List.sort
+       (fun ((_, a, _), _) ((_, b, _), _) -> Int64.compare a b)
+       range_lambda_list)
+
+let combine_numeric loc arg partial ctx def
+    (range_lambda_list, total, _pats) =
+  let fail, local_jumps = mk_failaction_neg partial ctx def in
+  let kind =
+    match range_lambda_list with
+    | ((kind, _, _), _) :: _ -> kind
+    | [] -> assert false
+  in
+  let lambda1 =
+    match (kind : Numeric.kind) with
+    | Int | Char ->
+        let ranges =
+          List.map
+            (fun ((_, lo, hi), act) -> (Int64.to_int lo, Int64.to_int hi, act))
+            range_lambda_list
+        in
+        let edges, (cases, actions) =
+          as_interval_ranges fail
+            ~low:(Int64.to_int (Numeric.min_of kind))
+            ~high:(Int64.to_int (Numeric.max_of kind))
+            ranges
+        in
+        Switcher.zyva loc edges arg cases actions
+    | Int32 | Int64 | Nativeint ->
+        make_range_test_tree loc kind fail arg range_lambda_list
+  in
+  (lambda1, Jumps.union local_jumps total)
+
 let split_cases tag_lambda_list =
   let rec split_rec = function
     | [] -> ([], [])
@@ -4054,6 +4332,19 @@ and do_compile_matching ~scopes repr partial ctx pmh =
           compile_no_test
             (divide_record ~scopes lbl.lbl_all ph)
             Context.combine
+      | Interval _ ->
+          compile_test
+            divide_numeric
+            (combine_numeric ploc arg arg_partial)
+      | Constant (Const_int _ | Const_char _ | Const_int32 _ | Const_int64 _
+                 | Const_nativeint _)
+        when List.exists
+               (fun ((p, _), _) ->
+                  match p.pat_desc with `Interval _ -> true | _ -> false)
+               pm.cases ->
+          compile_test
+            divide_numeric
+            (combine_numeric ploc arg arg_partial)
       | Constant cst ->
           compile_test
             divide_constant
@@ -4403,7 +4694,8 @@ let flatten_simple_pattern size (p : Simple.pattern) =
   | `Record _
   | `Lazy _
   | `Construct _
-  | `Constant _ ->
+  | `Constant _
+  | `Interval _ ->
       (* All calls to this function originate from [do_for_multiple_match],
          where we know that the scrutinee is a tuple literal.
 

@@ -1175,7 +1175,7 @@ and build_as_type_aux (env : Env.t) p =
           newty (Tvariant (create_row ~fields ~fixed ~name
                              ~closed:false ~more:(newvar())))
       end
-  | Tpat_any | Tpat_var _ | Tpat_constant _
+  | Tpat_any | Tpat_var _ | Tpat_constant _ | Tpat_interval _
   | Tpat_array _ | Tpat_lazy _ -> p.pat_type
 
 (* Constraint solving during typing of patterns *)
@@ -2255,26 +2255,27 @@ and type_pat_aux
         pat_attributes = sp.ppat_attributes;
         pat_env = !!penv }
   | Ppat_interval (c1, c2) ->
-      let open Ast_helper in
-      let get_bound = function
-        | {pconst_desc = Pconst_char c; _} -> c
-        | {pconst_loc = loc; _} ->
-            Error.log_and_raise loc !!penv Invalid_interval
+      (* [lo .. hi] on integers or characters is inclusive on both ends;
+         the bounds may be given in either order. *)
+      let bound c =
+        match constant_or_raise !!penv c.pconst_loc c with
+        | (Const_int _ | Const_char _ | Const_int32 _ | Const_int64 _
+          | Const_nativeint _) as k -> k
+        | _ -> Error.log_and_raise c.pconst_loc !!penv Invalid_interval
       in
-      let c1 = get_bound c1 in
-      let c2 = get_bound c2 in
-      let gloc = {loc with Location.loc_ghost=true} in
-      let rec loop c1 c2 =
-        if c1 = c2 then Pat.constant ~loc:gloc (Const.char ~loc:gloc c1)
-        else
-          Pat.or_ ~loc:gloc
-            (Pat.constant ~loc:gloc (Const.char ~loc:gloc c1))
-            (loop (Char.chr(Char.code c1 + 1)) c2)
+      let k1 = bound c1 in
+      let k2 = bound c2 in
+      let lo, hi =
+        match Patterns.Numeric.of_constants k1 k2 with
+        | Some r -> if Int64.compare r.lo r.hi <= 0 then k1, k2 else k2, k1
+        | None -> Error.log_and_raise c2.pconst_loc !!penv Invalid_interval
       in
-      let p = if c1 <= c2 then loop c1 c2 else loop c2 c1 in
-      let p = {p with ppat_loc=loc} in
-      type_pat tps category p expected_ty
-        (* TODO: record 'extra' to remember about interval *)
+      rvp @@ solve_expected {
+        pat_desc = Tpat_interval (lo, hi);
+        pat_loc = loc; pat_extra = [];
+        pat_type = type_constant lo;
+        pat_attributes = sp.ppat_attributes;
+        pat_env = !!penv }
   | Ppat_tuple (spl, closed) ->
       assert (closed = Open || List.length spl >= 2);
       Option.iter
@@ -2928,6 +2929,11 @@ let rec check_counter_example_pat
   | Tpat_constant cst ->
       let cst = constant_or_raise !!penv loc (Untypeast.constant cst) in
       k @@ solve_expected (mp (Tpat_constant cst) ~pat_type:(type_constant cst))
+  | Tpat_interval (c1, c2) ->
+      let c1 = constant_or_raise !!penv loc (Untypeast.constant c1) in
+      let c2 = constant_or_raise !!penv loc (Untypeast.constant c2) in
+      k @@ solve_expected
+        (mp (Tpat_interval (c1, c2)) ~pat_type:(type_constant c1))
   | Tpat_tuple tpl ->
       assert (List.length tpl >= 2);
       let expected_tys = solve_Ppat_tuple loc penv tpl expected_ty in
@@ -8706,7 +8712,8 @@ let report_error ~loc env =
         reason_str Style.inline_code name
   | Invalid_interval ->
       Location.errorf ~loc
-        "@[Only character intervals are supported in patterns.@]"
+        "@[Only character and integer intervals are supported in \
+         patterns.@]"
   | Invalid_for_loop_index ->
       Location.errorf ~loc
         "@[Invalid for-loop index: only variables and %a are allowed.@]"

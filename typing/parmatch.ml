@@ -131,6 +131,73 @@ let extra_pat =
    when an "incoherence" is not detected by this check.
 *)
 
+(* Integer and character ranges.
+
+   Constants and intervals of type [int] or [char] are numeric heads: closed
+   ranges of machine integers. As in Rust's exhaustiveness checking of range
+   patterns, a column that contains an interval is split at the boundaries of
+   all its ranges into "elementary" ranges, each of them being either included
+   in or disjoint from every range of the column. After this split, two
+   numeric heads are either equal or disjoint, which is what the rest of the
+   algorithm needs, and no range is enumerated value by value. *)
+
+module Numeric = Patterns.Numeric
+
+let numeric_range_of_head (h : Patterns.Head.t) =
+  match h.pat_desc with
+  | Patterns.Head.Constant c -> Numeric.of_constants c c
+  | Patterns.Head.Interval (c1, c2) -> Numeric.of_constants c1 c2
+  | _ -> None
+
+let numeric_head_desc (r : Numeric.range) : Patterns.Head.desc =
+  let c1, c2 = Numeric.bounds r in
+  if Numeric.is_singleton r then Patterns.Head.Constant c1
+  else Patterns.Head.Interval (c1, c2)
+
+let is_interval_head (h : Patterns.Head.t) =
+  match h.pat_desc with Patterns.Head.Interval _ -> true | _ -> false
+
+(* Split the numeric heads of the first column of a simplified matrix (rows
+   of the form [((head, args), rest)]) at the boundaries of all the ranges
+   of the column and of the [query] heads. Columns without intervals are
+   left untouched. *)
+let split_numeric_column ?(query = []) col =
+  if not (List.exists is_interval_head query
+          || List.exists (fun ((h, _), _) -> is_interval_head h) col)
+  then col
+  else begin
+    let ranges =
+      List.filter_map numeric_range_of_head query
+      @ List.filter_map (fun ((h, _), _) -> numeric_range_of_head h) col
+    in
+    let cuts = Numeric.cuts ranges in
+    List.concat_map
+      (fun (((h, args), rest) as row) ->
+         match numeric_range_of_head h with
+         | None -> [ row ]
+         | Some r ->
+             List.map
+               (fun seg ->
+                  (({ h with pat_desc = numeric_head_desc seg }, args), rest))
+               (Numeric.split cuts r))
+      col
+  end
+
+(* The pieces into which the numeric query head [hq] must be cut to be
+   compared with the (not yet split) first column [col]: each piece is
+   either included in or disjoint from every range of [col]. *)
+let query_pieces col hq =
+  match numeric_range_of_head hq with
+  | Some r when not (Numeric.is_singleton r) ->
+      let cuts =
+        Numeric.cuts
+          (List.filter_map (fun ((h, _), _) -> numeric_range_of_head h) col)
+      in
+      List.map
+        (fun seg -> { hq with pat_desc = numeric_head_desc seg })
+        (Numeric.split cuts r)
+  | _ -> [ hq ]
+
 (* Given the first column of a simplified matrix, this function first looks for
    a "discriminating" pattern on that column (i.e. a non-omega one) and then
    check that every other head pattern in the column is coherent with that one.
@@ -158,6 +225,15 @@ let all_coherent column =
           | Const_nativeint _
           | Const_float _
           | Const_string _), _ -> false
+      end
+    | (Interval _ | Constant (Const_int _ | Const_char _ | Const_int32 _
+                            | Const_int64 _ | Const_nativeint _)),
+      (Interval _ | Constant (Const_int _ | Const_char _ | Const_int32 _
+                            | Const_int64 _ | Const_nativeint _)) -> begin
+        (* only reached when one of them is an interval *)
+        match numeric_range_of_head hp1, numeric_range_of_head hp2 with
+        | Some r1, Some r2 -> r1.kind = r2.kind
+        | _ -> false
       end
     | Tuple l1, Tuple l2 -> l1 = l2
     | Record (lbl1 :: _), Record (lbl2 :: _) ->
@@ -308,6 +384,14 @@ module Compat
       (compat p1 q || compat p2 q)
   | _,Tpat_or (q1,q2,_) ->
       (compat p q1 || compat p q2)
+(* Integer and character constants and intervals *)
+  | (Tpat_interval _, (Tpat_constant _ | Tpat_interval _))
+  | (Tpat_constant _, Tpat_interval _) ->
+      begin match Numeric.of_pat_desc p.pat_desc,
+                  Numeric.of_pat_desc q.pat_desc with
+      | Some r1, Some r2 -> Numeric.overlap r1 r2
+      | _ -> false
+      end
 (* Constructors, with special case for extension *)
   | Tpat_construct (_, c1, ps1, _), Tpat_construct (_, c2, ps2, _) ->
       Constr.equal c1 c2 && compats ps1 ps2
@@ -389,6 +473,9 @@ let simple_match d h =
   | Variant { tag = t1; _ }, Variant { tag = t2 } ->
       t1 = t2
   | Constant c1, Constant c2 -> const_compare c1 c2 = 0
+  | Interval (a1, b1), Interval (a2, b2) ->
+      (* heads of a split column are equal or disjoint *)
+      const_compare a1 a2 = 0 && const_compare b1 b2 = 0
   | Lazy, Lazy -> true
   | Record _, Record _ -> true
   | Tuple lbls1, Tuple lbls2 -> lbls1 = lbls2
@@ -419,7 +506,7 @@ let extract_fields lbls arg =
 let simple_match_args discr head args =
   let open Patterns.Head in
   match head.pat_desc with
-  | Constant _ -> []
+  | Constant _ | Interval _ -> []
   | Construct _
   | Variant _
   | Tuple _
@@ -436,7 +523,8 @@ let simple_match_args discr head args =
       | Tuple lbls -> omega_list lbls
       | Variant { has_arg = false }
       | Any
-      | Constant _ -> []
+      | Constant _
+      | Interval _ -> []
       end
 
 (* Consider a pattern matrix whose first column has been simplified to contain
@@ -551,7 +639,7 @@ let set_args q r = match q with
     make_pat
       (Tpat_array (am, args)) q.pat_type q.pat_env::
     rest
-| {pat_desc=Tpat_constant _|Tpat_any} ->
+| {pat_desc=Tpat_constant _|Tpat_interval _|Tpat_any} ->
     q::r (* case any is used in matching.ml *)
 | {pat_desc = (Tpat_var _ | Tpat_alias _ | Tpat_or _); _} ->
     fatal_error "Parmatch.set_args"
@@ -585,12 +673,17 @@ let simplify_head_pat ~add_column p ps k =
        add_column (Patterns.Head.deconstruct { p with pat_desc = view }) ps k
   in simplify_head_pat p ps k
 
-let rec simplify_first_col = function
+let rec simplify_first_col_raw = function
   | [] -> []
   | [] :: _ -> assert false (* the rows are non-empty! *)
   | (p::ps) :: rows ->
       let add_column p ps k = (p, ps) :: k in
-      simplify_head_pat ~add_column p ps (simplify_first_col rows)
+      simplify_head_pat ~add_column p ps (simplify_first_col_raw rows)
+
+(* The numeric heads of the column are split, see [split_numeric_column];
+   [query] are the heads we are going to compare the column with. *)
+let simplify_first_col ?query pss =
+  split_numeric_column ?query (simplify_first_col_raw pss)
 
 
 (* Builds the specialized matrix of [pss] according to the discriminating
@@ -794,8 +887,22 @@ let full_match closing env =  match env with
           (fun (tag,f) ->
             row_field_repr f = Rabsent || List.mem tag fields)
           (row_fields row)
-  | Constant Const_char _ ->
-      List.length env = 256
+  | Constant (Const_char _ | Const_int _ | Const_int32 _ | Const_int64 _
+             | Const_nativeint _)
+  | Interval _ ->
+      begin match numeric_range_of_head discr with
+      | Some { kind; _ } ->
+          let ranges =
+            List.filter_map
+              (fun (d, _) ->
+                 match numeric_range_of_head d with
+                 | Some r when r.kind = kind -> Some r
+                 | _ -> None)
+              env
+          in
+          Numeric.covers_all kind ranges
+      | None -> false
+      end
   | Constant _
   | Array _ -> false
   | Tuple _
@@ -815,7 +922,8 @@ let should_extend ext env = match ext with
           let path = get_constructor_type_path p.pat_type p.pat_env in
           Path.same path ext
       | Construct {cstr_tag=(Cstr_extension _)} -> false
-      | Constant _ | Tuple _ | Variant _ | Record _ | Array _ | Lazy -> false
+      | Constant _ | Interval _ | Tuple _ | Variant _ | Record _ | Array _
+      | Lazy -> false
       | Any -> assert false
       end
 end
@@ -988,54 +1096,52 @@ let build_other ext env =
                     make_pat (Tpat_or (pat, p_res, None)) d.pat_type d.pat_env)
                   pat other_pats
             end
-      | Constant Const_char _ ->
-          let all_chars =
-            List.map
-              (fun (p,_) -> match p.pat_desc with
-              | Constant (Const_char c) -> c
-              | _ -> assert false)
-              env
-          in
-          let rec find_other i imax =
-            if i > imax then raise Not_found
-            else
-              let ci = Char.chr i in
-              if List.mem ci all_chars then
-                find_other (i+1) imax
-              else
-                make_pat (Tpat_constant (Const_char ci)) d.pat_type d.pat_env
-          in
-          let rec try_chars = function
-            | [] -> Patterns.omega
-            | (c1,c2) :: rest ->
-                try
-                  find_other (Char.code c1) (Char.code c2)
-                with
-                | Not_found -> try_chars rest
-          in
-          try_chars
-            [ 'a', 'z' ; 'A', 'Z' ; '0', '9' ;
-              ' ', '~' ; Char.chr 0 , Char.chr 255]
-      | Constant Const_int _ ->
-          build_other_constant
-            (function Constant(Const_int i) -> i | _ -> assert false)
-            (function i -> Tpat_constant(Const_int i))
-            0 succ d env
-      | Constant Const_int32 _ ->
-          build_other_constant
-            (function Constant(Const_int32 i) -> i | _ -> assert false)
-            (function i -> Tpat_constant(Const_int32 i))
-            0l Int32.succ d env
-      | Constant Const_int64 _ ->
-          build_other_constant
-            (function Constant(Const_int64 i) -> i | _ -> assert false)
-            (function i -> Tpat_constant(Const_int64 i))
-            0L Int64.succ d env
-      | Constant Const_nativeint _ ->
-          build_other_constant
-            (function Constant(Const_nativeint i) -> i | _ -> assert false)
-            (function i -> Tpat_constant(Const_nativeint i))
-            0n Nativeint.succ d env
+      | Constant (Const_char _ | Const_int _ | Const_int32 _ | Const_int64 _
+                 | Const_nativeint _)
+      | Interval _ ->
+          begin match numeric_range_of_head d with
+          | None -> Patterns.omega
+          | Some { kind; _ } ->
+              let ranges =
+                List.filter_map
+                  (fun (p, _) ->
+                     match numeric_range_of_head p with
+                     | Some r when r.kind = kind -> Some r
+                     | _ -> None)
+                  env
+              in
+              let find_char () =
+                (* prefer printable characters *)
+                let covered i =
+                  List.exists
+                    (fun (r : Numeric.range) ->
+                       Int64.compare r.lo i <= 0 && Int64.compare i r.hi <= 0)
+                    ranges
+                in
+                let try_range (c1, c2) =
+                  let rec loop i =
+                    if i > Char.code c2 then None
+                    else if covered (Int64.of_int i) then loop (i + 1)
+                    else Some (Int64.of_int i)
+                  in
+                  loop (Char.code c1)
+                in
+                List.find_map try_range
+                  [ 'a', 'z' ; 'A', 'Z' ; '0', '9' ;
+                    ' ', '~' ; Char.chr 0 , Char.chr 255 ]
+              in
+              let found =
+                match kind with
+                | Numeric.Char -> find_char ()
+                | Numeric.Int | Numeric.Int32 | Numeric.Int64
+                | Numeric.Nativeint -> Numeric.find_outside kind ranges
+              in
+              match found with
+              | Some i ->
+                  make_pat (Tpat_constant (Numeric.to_constant kind i))
+                    d.pat_type d.pat_env
+              | None -> Patterns.omega
+          end
       | Constant Const_string _ ->
           build_other_constant
             (function Constant(Const_string (s, _, _)) -> String.length s
@@ -1066,7 +1172,8 @@ let build_other ext env =
 
 let rec has_instance p = match p.pat_desc with
   | Tpat_variant (l,_,r) when is_absent l r -> false
-  | Tpat_any | Tpat_var _ | Tpat_constant _ | Tpat_variant (_,None,_) -> true
+  | Tpat_any | Tpat_var _ | Tpat_constant _ | Tpat_interval _
+  | Tpat_variant (_,None,_) -> true
   | Tpat_alias (p,_,_,_,_) | Tpat_variant (_,Some p,_) -> has_instance p
   | Tpat_or (p1,p2,_) -> has_instance p1 || has_instance p2
   | Tpat_construct (_,_,ps,_) | Tpat_array (_, ps) ->
@@ -1133,8 +1240,18 @@ let rec satisfiable pss qs = match pss with
        | `Variant (l,_,r) when is_absent l r -> false
        | #Patterns.Simple.view as view ->
           let q = { q with pat_desc = view } in
-          let pss = simplify_first_col pss in
           let hq, qargs = Patterns.Head.deconstruct q in
+          let pss_raw = simplify_first_col_raw pss in
+          begin match query_pieces pss_raw hq with
+          | _ :: _ :: _ as pieces ->
+              (* [q] is a numeric range overlapping several elementary ranges
+                 of the column: consider each of them. *)
+              List.exists
+                (fun h ->
+                   satisfiable pss (Patterns.Head.to_omega_pattern h :: qs))
+                pieces
+          | _ ->
+          let pss = split_numeric_column ~query:[hq] pss_raw in
           if not (all_coherent (hq :: first_column pss)) then
             false
           else begin
@@ -1142,6 +1259,7 @@ let rec satisfiable pss qs = match pss with
               satisfiable (build_specialized_submatrix ~extend_row:(@) q0 pss)
                 (simple_match_args q0 hq qargs @ qs)
             end
+          end
 
 (* While [satisfiable] only checks whether the last row of [pss + qs] is
    satisfiable, this function returns the (possibly empty) list of vectors [es]
@@ -1209,7 +1327,16 @@ let rec list_satisfying_vectors pss qs =
       | #Patterns.Simple.view as view ->
           let q = { q with pat_desc = view } in
           let hq, qargs = Patterns.Head.deconstruct q in
-          let pss = simplify_first_col pss in
+          let pss_raw = simplify_first_col_raw pss in
+          begin match query_pieces pss_raw hq with
+          | _ :: _ :: _ as pieces ->
+              List.concat_map
+                (fun h ->
+                   list_satisfying_vectors pss
+                     (Patterns.Head.to_omega_pattern h :: qs))
+                pieces
+          | _ ->
+          let pss = split_numeric_column ~query:[hq] pss_raw in
           if not (all_coherent (hq :: first_column pss)) then
             []
           else begin
@@ -1218,6 +1345,7 @@ let rec list_satisfying_vectors pss qs =
               (list_satisfying_vectors
                  (build_specialized_submatrix ~extend_row:(@) q0 pss)
                  (simple_match_args q0 hq qargs @ qs))
+          end
           end
 
 (******************************************)
@@ -1248,12 +1376,20 @@ let rec do_match pss qs = match qs with
   | #Patterns.Simple.view as view ->
       let q = { q with pat_desc = view } in
       let q0, qargs = Patterns.Head.deconstruct q in
-      let pss = simplify_first_col pss in
+      let pss_raw = simplify_first_col_raw pss in
+      begin match query_pieces pss_raw q0 with
+      | _ :: _ :: _ as pieces ->
+          List.exists
+            (fun h -> do_match pss (Patterns.Head.to_omega_pattern h :: qs))
+            pieces
+      | _ ->
+      let pss = split_numeric_column ~query:[q0] pss_raw in
       (* [pss] will (or won't) match [q0 :: qs] regardless of the coherence of
          its first column. *)
       do_match
         (build_specialized_submatrix ~extend_row:(@) q0 pss)
         (qargs @ qs)
+      end
 
 (*
 let print_pat pat =
@@ -1546,7 +1682,7 @@ let push_or r = match r.active with
 let push_or_column rs = List.map push_or rs
 and push_no_or_column rs = List.map push_no_or rs
 
-let rec simplify_first_usefulness_col = function
+let rec simplify_first_usefulness_col_raw = function
   | [] -> []
   | row :: rows ->
     match row.active with
@@ -1555,7 +1691,7 @@ let rec simplify_first_usefulness_col = function
       let add_column p ps k =
         (p, { row with active = ps }) :: k in
       simplify_head_pat ~add_column p ps
-        (simplify_first_usefulness_col rows)
+        (simplify_first_usefulness_col_raw rows)
 
 (* Back to normal matrices *)
 let make_vector r = List.rev r.no_ors
@@ -1648,9 +1784,16 @@ let rec every_satisfiables pss qs = match qs.active with
         Unused
     | #Patterns.Simple.view as view ->
         let q = { q with pat_desc = view } in
-        (* standard case, filter matrix *)
-        let pss = simplify_first_usefulness_col pss in
         let hq, args = Patterns.Head.deconstruct q in
+        let pss_raw = simplify_first_usefulness_col_raw pss in
+        begin match query_pieces pss_raw hq with
+        | _ :: _ :: _ ->
+            (* [q] is a numeric range overlapping several elementary ranges
+               of the column: [satisfiable] knows how to split it. *)
+            every_satisfiables (push_no_or_column pss) (push_no_or qs)
+        | _ ->
+        (* standard case, filter matrix *)
+        let pss = split_numeric_column ~query:[hq] pss_raw in
         (* The handling of incoherent matrices is kept in line with
            [satisfiable] *)
         if not (all_coherent (hq :: first_column pss)) then
@@ -1661,6 +1804,7 @@ let rec every_satisfiables pss qs = match qs.active with
             (build_specialized_submatrix q0 pss
               ~extend_row:(fun ps r -> { r with active = ps @ r.active }))
             {qs with active=simple_match_args q0 hq args @ rem}
+        end
         end
     end
 
@@ -1707,6 +1851,13 @@ let rec le_pat p q =
   | Tpat_alias(p,_,_,_,_), _ -> le_pat p q
   | _, Tpat_alias(q,_,_,_,_) -> le_pat p q
   | Tpat_constant(c1), Tpat_constant(c2) -> const_compare c1 c2 = 0
+  | (Tpat_interval _, (Tpat_constant _ | Tpat_interval _))
+  | (Tpat_constant _, Tpat_interval _) ->
+      begin match Numeric.of_pat_desc p.pat_desc,
+                  Numeric.of_pat_desc q.pat_desc with
+      | Some r1, Some r2 -> Numeric.contains r1 r2
+      | _ -> false
+      end
   | Tpat_construct(_,c1,ps,_), Tpat_construct(_,c2,qs,_) ->
       Data_types.equal_constr c1 c2 && le_pats ps qs
   | Tpat_variant(l1,Some p1,_), Tpat_variant(l2,Some p2,_) ->
@@ -1762,6 +1913,23 @@ let rec lub p q = match p.pat_desc,q.pat_desc with
 | _,(Tpat_any|Tpat_var _) -> p
 | Tpat_or (p1,p2,_),_     -> orlub p1 p2 q
 | _,Tpat_or (q1,q2,_)     -> orlub q1 q2 p (* Thanks god, lub is commutative *)
+| (Tpat_interval _, (Tpat_constant _ | Tpat_interval _))
+| (Tpat_constant _, Tpat_interval _) ->
+    begin match Numeric.of_pat_desc p.pat_desc,
+                Numeric.of_pat_desc q.pat_desc with
+    | Some r1, Some r2 ->
+        begin match Numeric.inter r1 r2 with
+        | None -> raise Empty
+        | Some r ->
+            let c1, c2 = Numeric.bounds r in
+            let pat_desc =
+              if Numeric.is_singleton r then Tpat_constant c1
+              else Tpat_interval (c1, c2)
+            in
+            { p with pat_desc }
+        end
+    | _ -> raise Empty
+    end
 | Tpat_constant c1, Tpat_constant c2 when const_compare c1 c2 = 0 -> p
 | Tpat_tuple ps, Tpat_tuple qs ->
     let rs = tuple_lubs ps qs in
@@ -1962,7 +2130,8 @@ let rec collect_paths_from_pat r p = match p.pat_desc with
       collect_paths_from_pat
       (if extendable_path path then add_path path r else r)
       ps
-| Tpat_any|Tpat_var _|Tpat_constant _| Tpat_variant (_,None,_) -> r
+| Tpat_any|Tpat_var _|Tpat_constant _|Tpat_interval _
+| Tpat_variant (_,None,_) -> r
 | Tpat_tuple ps ->
     List.fold_left (fun r (_, p) -> collect_paths_from_pat r p) r ps
 | Tpat_array (_, ps) | Tpat_construct (_, {cstr_tag=Cstr_extension _}, ps, _)->
@@ -2102,6 +2271,7 @@ let inactive ~partial pat =
             | Const_int _ | Const_char _ | Const_float _
             | Const_int32 _ | Const_int64 _ | Const_nativeint _ -> true
           end
+        | Tpat_interval _ -> true
         | Tpat_tuple ps ->
             List.for_all (fun (_,p) -> loop p) ps
         | Tpat_construct (_, _, ps, _) | Tpat_array (Immutable, ps) ->
@@ -2262,18 +2432,21 @@ let simplify_head_amb_pat head_bound_variables varsets ~add_column p ps k =
 *)
 type ('a, 'b) signed = Positive of 'a | Negative of 'b
 
-let rec simplify_first_amb_col = function
+let rec simplify_first_amb_col_raw = function
   | [] -> []
   | (Negative [] | Positive { row = []; _ }) :: _  -> assert false
   | Negative (n :: ns) :: rem ->
       let add_column n ns k = (n, Negative ns) :: k in
       simplify_head_pat
-        ~add_column n ns (simplify_first_amb_col rem)
+        ~add_column n ns (simplify_first_amb_col_raw rem)
   | Positive { row = p::ps; varsets; }::rem ->
       let add_column p ps k = (p, Positive ps) :: k in
       simplify_head_amb_pat
         Ident.Set.empty varsets
-        ~add_column p ps (simplify_first_amb_col rem)
+        ~add_column p ps (simplify_first_amb_col_raw rem)
+
+let simplify_first_amb_col m =
+  split_numeric_column (simplify_first_amb_col_raw m)
 
 (* Compute stable bindings *)
 
